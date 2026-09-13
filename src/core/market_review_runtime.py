@@ -105,6 +105,7 @@ def build_market_review_runtime(
                 "searxng_public_instances_enabled",
                 False,
             ),
+            searxng_timeout_seconds=getattr(config, "searxng_timeout_seconds", None),
             patchright_enabled=getattr(config, "patchright_enabled", False),
             patchright_base_url=getattr(
                 config,
