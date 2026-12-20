@@ -10,11 +10,12 @@ Tools:
 """
 
 import logging
+from dataclasses import replace
 from datetime import date
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.agent.tools.execution import check_tool_execution
+from src.agent.tools.execution import check_tool_execution, get_tool_stock_identity, get_tool_analysis_target
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
 
 logger = logging.getLogger(__name__)
@@ -24,12 +25,15 @@ _MARKET_DATA_STOCK_POLICY = ToolPolicy.declared(
     side_effects=["network_read"],
     permissions=["market_data:read"],
     scope_dimensions=["stock"],
+    supported_asset_types=("stock",),
 )
+_MARKET_QUOTE_POLICY = replace(_MARKET_DATA_STOCK_POLICY, supported_asset_types=("stock", "index"))
 _MARKET_DATA_CACHE_POLICY = ToolPolicy.declared(
     read_only=True,
     side_effects=["network_read", "db_read", "db_write_cache"],
     permissions=["market_data:read"],
     scope_dimensions=["stock"],
+    supported_asset_types=("stock", "index"),
 )
 _ANALYSIS_CONTEXT_POLICY = ToolPolicy.declared(
     read_only=True,
@@ -37,6 +41,7 @@ _ANALYSIS_CONTEXT_POLICY = ToolPolicy.declared(
     permissions=["analysis_context:read"],
     scope_dimensions=["stock"],
     cancellation_safe=True,
+    supported_asset_types=("stock", "index"),
 )
 _PORTFOLIO_READ_POLICY = ToolPolicy.declared(
     read_only=True,
@@ -115,6 +120,9 @@ def _normalize_history_days(days: Any) -> Tuple[int, Dict[str, Any]]:
 
 def _history_code_candidates(stock_code: str) -> Tuple[List[str], str]:
     """Return cache lookup candidates plus canonical write code."""
+    identity = get_tool_stock_identity(stock_code)
+    if identity is not None:
+        return [identity.stock_code], identity.stock_code
     from data_provider.base import canonical_stock_code, normalize_stock_code
     from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 
@@ -268,7 +276,8 @@ def _compact_portfolio_risk(risk: dict, top_n: int = 10) -> dict:
 def _handle_get_realtime_quote(stock_code: str) -> dict:
     """Get real-time stock quote."""
     manager = _get_fetcher_manager()
-    quote = manager.get_realtime_quote(stock_code)
+    target = get_tool_analysis_target(stock_code)
+    quote = manager.get_realtime_quote(stock_code, **({"analysis_target": target} if target is not None else {}))
     if quote is None:
         return {
             "error": f"No realtime quote available for {stock_code}",
@@ -313,7 +322,7 @@ get_realtime_quote_tool = ToolDefinition(
     ],
     handler=_handle_get_realtime_quote,
     category="data",
-    policy=_MARKET_DATA_STOCK_POLICY,
+    policy=_MARKET_QUOTE_POLICY,
 )
 
 
@@ -325,7 +334,7 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
     """Get daily OHLCV history data."""
     effective_days, metadata = _normalize_history_days(days)
 
-    from src.services.history_loader import load_history_df
+    from src.services.history_loader import finite_volume_ratio, load_history_df
     df, source = load_history_df(stock_code, days=effective_days)
 
     if df is None or df.empty:
@@ -337,7 +346,9 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
     if source != "db_cache":
         _, normalized_code = _history_code_candidates(stock_code)
         try:
-            saved_count = _get_db().save_daily_data(df, normalized_code, source)
+            from src.services.history_loader import closed_agent_bars
+            closed = closed_agent_bars(stock_code, df)
+            saved_count = 0 if closed.empty else _get_db().save_daily_data(closed, normalized_code, source)
             logger.info(
                 "Agent daily history persisted for %s (source=%s, new_records=%s)",
                 normalized_code,
@@ -351,12 +362,18 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
                 exc,
             )
 
-    # Convert DataFrame to list of dicts (last N records)
-    records = df.tail(min(effective_days, len(df))).to_dict(orient="records")
-    # Ensure date is string
+    # A float column cannot hold None: convert missing bar fields at export.
+    history = df.tail(effective_days)
+    # Both providers and old cached bars may contain infinite returns after a zero close.
+    valid = history.notna() & ~history.isin([float("inf"), float("-inf")])
+    records = history.astype(object).where(valid, None).to_dict(orient="records")
+    # Ensure date is string. Missing volume ratios are null, matching
+    # get_analysis_context(); do not fill them back to 1.0.
     for r in records:
         if "date" in r:
             r["date"] = str(r["date"])
+        if "volume_ratio" in r:
+            r["volume_ratio"] = finite_volume_ratio(r["volume_ratio"])
 
     response_code = stock_code
     if source == "db_cache" and records:
@@ -496,8 +513,9 @@ get_analysis_context_tool = ToolDefinition(
 def _handle_get_stock_info(stock_code: str) -> dict:
     """Get stock fundamental information through unified fundamental context."""
     manager = _get_fetcher_manager()
+    target = get_tool_analysis_target(stock_code)
     try:
-        fundamental_context = manager.get_fundamental_context(stock_code)
+        fundamental_context = manager.get_fundamental_context(stock_code, **({"analysis_target": target} if target is not None else {}))
     except Exception as e:
         logger.warning(f"get_stock_info via fundamental pipeline failed for {stock_code}: {e}")
         fundamental_context = manager.build_failed_fundamental_context(stock_code, str(e))
@@ -509,7 +527,7 @@ def _handle_get_stock_info(stock_code: str) -> dict:
 
     stock_name = stock_code.upper()
     try:
-        stock_name = manager.get_stock_name(stock_code) or stock_name
+        stock_name = manager.get_stock_name(stock_code, **({"analysis_target": target} if target is not None else {})) or stock_name
     except Exception:
         pass
 

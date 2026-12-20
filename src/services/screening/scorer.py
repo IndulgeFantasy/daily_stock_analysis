@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 # Derived from AlphaSift revision 9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf.
+# US screening additions adapted from AlphaSift revision 21814f836af34237818c58c559a002e29dec640d.
 # Licensed under Apache-2.0 and modified for daily_stock_analysis.
 """screen_score calculation."""
 
@@ -99,11 +100,20 @@ def compute_screen_scores(df: pd.DataFrame, config: ScreeningConfig) -> pd.DataF
     for name, series in factors.items():
         result[_FACTOR_COLUMNS[name]] = series.round(4)
 
-    weights = _normalized_factor_weights(config)
+    # AlphaSift tapers percentile scoring on small pools (none at 5, full at 30).
+    blend = min(1.0, max(0.0, float(config.scoring_profile.get("factor_rank_blend", 0))))
+    blend *= min(1.0, max(0.0, (len(result) - 5) / 25))
+    weights = normalized_factor_weights(config)
     result["screen_score"] = 0.0
     for factor, weight in weights.items():
         if factor in factors:
-            result["screen_score"] += factors[factor] * weight
+            component = factors[factor]
+            if blend and factor in {"momentum", "reversal", "activity", "stability"}:
+                if component.nunique(dropna=True) > 1:
+                    ranked = _rank_score(component, lower_is_better=False)
+                    component = (1 - blend) * component.fillna(50) + blend * ranked
+                    result[_FACTOR_COLUMNS[factor]] = component.round(4)
+            result["screen_score"] += component * weight
 
     result["screen_score"] = result["screen_score"].clip(0, 100)
 
@@ -115,8 +125,8 @@ def factor_score_columns() -> dict[str, str]:
     return dict(_FACTOR_COLUMNS)
 
 
-def _normalized_factor_weights(config: ScreeningConfig) -> dict[str, float]:
-    """Use explicit factor weights, or derive a sane legacy default from tech_weight."""
+def normalized_factor_weights(config: ScreeningConfig) -> dict[str, float]:
+    """Return the exact effective weights used by the scorer."""
     raw_weights = config.factor_weights or {
         "value": (1 - config.tech_weight) * 0.50,
         "liquidity": (1 - config.tech_weight) * 0.25,
@@ -133,6 +143,11 @@ def _normalized_factor_weights(config: ScreeningConfig) -> dict[str, float]:
     if total <= 0:
         return {"value": 0.4, "liquidity": 0.2, "momentum": 0.2, "activity": 0.2}
     return {factor: weight / total for factor, weight in weights.items()}
+
+
+def _normalized_factor_weights(config: ScreeningConfig) -> dict[str, float]:
+    """Backward-compatible alias for callers that used the former private helper."""
+    return normalized_factor_weights(config)
 
 
 def _compute_factor_scores(df: pd.DataFrame, config: ScreeningConfig | None = None) -> dict[str, pd.Series]:

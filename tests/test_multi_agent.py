@@ -20,11 +20,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-# Keep test runnable when optional LLM deps are missing
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.agent.orchestrator import _extract_stock_code, _COMMON_WORDS, AgentOrchestrator
 from src.agent.protocols import (
@@ -1145,7 +1140,7 @@ class TestOrchestratorModes(unittest.TestCase):
         ctx.meta["skills_requested"] = [
             "bull_trend",
             "hot_theme",
-            "fund_flow",
+            "volume_breakout",
             "chan_theory",
         ]
 
@@ -1153,7 +1148,7 @@ class TestOrchestratorModes(unittest.TestCase):
 
         self.assertEqual(
             [agent.skill_id for agent in agents],
-            ["bull_trend", "hot_theme", "fund_flow", "chan_theory"],
+            ["bull_trend", "hot_theme", "volume_breakout", "chan_theory"],
         )
 
     def test_build_context_keeps_market_phase_context_in_meta_not_data(self):
@@ -2189,14 +2184,18 @@ class TestOrchestratorExecution(unittest.TestCase):
         orch = self._make_orchestrator()
         fake_result = OrchestratorResult(success=True, content="assistant reply")
 
-        with patch.object(orch, "_execute_pipeline", return_value=fake_result):
-            with patch("src.agent.conversation.conversation_manager.add_user_message") as add_user_message, \
+        with patch.object(orch, "_execute_pipeline", return_value=fake_result), \
+             patch("src.agent.orchestrator.build_visible_chat_history", return_value=[]):
+            with patch("src.agent.conversation.conversation_manager.commit_user_turn", return_value={"user_message_id": 1}) as add_user_message, \
                  patch("src.agent.conversation.conversation_manager.add_message") as add_message:
                 result = orch.chat("hello", "session-1")
 
         self.assertTrue(result.success)
-        add_user_message.assert_called_once_with("session-1", "hello", None)
-        add_message.assert_called_once_with("session-1", "assistant", "assistant reply")
+        self.assertEqual(add_user_message.call_count, 1)
+        self.assertEqual(add_user_message.call_args.args[1]["session_id"], "session-1")
+        self.assertEqual(add_user_message.call_args.args[2:], ("hello", None))
+        self.assertEqual(add_message.call_args.args, ("session-1", "assistant", "assistant reply"))
+        self.assertEqual(add_message.call_args.kwargs["accepted_turn"], {"user_message_id": 1})
 
     def test_chat_transaction_persists_user_before_multi_agent_execution(self):
         """SSE acceptance can occur after persistence but before the pipeline starts."""
@@ -2208,7 +2207,7 @@ class TestOrchestratorExecution(unittest.TestCase):
         with patch.object(orch, "_execute_pipeline", return_value=fake_result) as execute_pipeline:
             with patch("src.agent.orchestrator.build_visible_chat_history", return_value=[]):
                 with patch("src.agent.conversation.conversation_manager.get_or_create"):
-                    with patch("src.agent.conversation.conversation_manager.add_user_message") as add_user_message, \
+                    with patch("src.agent.conversation.conversation_manager.commit_user_turn", return_value={"user_message_id": 1}) as add_user_message, \
                          patch("src.agent.conversation.conversation_manager.add_message") as add_message:
                         turn = orch.prepare_turn(
                             message="hello",
@@ -2216,11 +2215,9 @@ class TestOrchestratorExecution(unittest.TestCase):
                             selected_skill_ids=["technical"],
                         )
 
-                        add_user_message.assert_called_once_with(
-                            "session-accepted",
-                            "hello",
-                            ["technical"],
-                        )
+                        self.assertEqual(add_user_message.call_count, 1)
+                        self.assertEqual(add_user_message.call_args.args[1]["session_id"], "session-accepted")
+                        self.assertEqual(add_user_message.call_args.args[2:], ("hello", ["technical"]))
                         execute_pipeline.assert_not_called()
 
                         result = orch.execute_turn(turn)
@@ -2243,13 +2240,15 @@ class TestOrchestratorExecution(unittest.TestCase):
         orch = self._make_orchestrator()
         fake_result = OrchestratorResult(success=False, error="boom")
 
-        with patch.object(orch, "_execute_pipeline", return_value=fake_result):
-            with patch("src.agent.conversation.conversation_manager.add_user_message"), \
+        with patch.object(orch, "_execute_pipeline", return_value=fake_result), \
+             patch("src.agent.orchestrator.build_visible_chat_history", return_value=[]):
+            with patch("src.agent.conversation.conversation_manager.commit_user_turn", return_value={"user_message_id": 1}), \
                  patch("src.agent.conversation.conversation_manager.add_message") as add_message:
                 result = orch.chat("hello", "session-2")
 
         self.assertFalse(result.success)
-        add_message.assert_any_call("session-2", "assistant", "[分析失败] boom")
+        self.assertEqual(add_message.call_args.args, ("session-2", "assistant", "[分析失败] boom"))
+        self.assertEqual(add_message.call_args.kwargs["accepted_turn"], {"user_message_id": 1})
 
     def test_execute_pipeline_fails_when_dashboard_parse_fails(self):
         orch = self._make_orchestrator()
@@ -2866,6 +2865,41 @@ class TestAgentMemory(unittest.TestCase):
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0].signal, "buy")
         self.assertEqual(history[0].price_at_analysis, 1880.0)
+
+    def test_calibration_stays_neutral_when_avg_confidence_missing(self):
+        from src.agent.memory import AgentMemory
+
+        fake_service = MagicMock()
+        fake_service.get_stock_summary.return_value = {
+            "total_evaluations": 30,
+            "win_rate": 0.72,
+            "direction_accuracy": 0.75,
+        }
+        with patch("src.services.backtest_service.BacktestService", return_value=fake_service):
+            mem = AgentMemory(enabled=True, min_samples=10)
+            cal = mem.get_calibration("technical", stock_code="600519")
+
+        self.assertFalse(cal.calibrated)
+        self.assertAlmostEqual(cal.calibration_factor, 1.0)
+        self.assertAlmostEqual(cal.avg_confidence, 0.5)
+
+    def test_calibration_uses_real_avg_confidence_when_present(self):
+        from src.agent.memory import AgentMemory
+
+        fake_service = MagicMock()
+        fake_service.get_skill_summary.return_value = {
+            "total_evaluations": 30,
+            "win_rate": 0.64,
+            "direction_accuracy": 0.70,
+            "avg_confidence": 0.80,
+        }
+        with patch("src.services.backtest_service.BacktestService", return_value=fake_service):
+            mem = AgentMemory(enabled=True, min_samples=10)
+            cal = mem.get_calibration("technical", skill_id="bull_trend")
+
+        self.assertTrue(cal.calibrated)
+        self.assertAlmostEqual(cal.avg_confidence, 0.80)
+        self.assertAlmostEqual(cal.calibration_factor, 0.80)
 
 
 class TestBaseAgentMemoryIntegration(unittest.TestCase):
